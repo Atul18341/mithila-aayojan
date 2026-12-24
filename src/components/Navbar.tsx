@@ -103,7 +103,7 @@ export default function Navbar() {
                 </Link>
               </li>
 
-              <li><Link href="#pricing" className="hover:text-orange-600 transition-colors">{t.navPricing}</Link></li>
+              <li><Link href="/pricing" className="hover:text-orange-600 transition-colors">{t.navPricing}</Link></li>
             </ul>
 
             <div className={`flex items-center gap-5 border-l pl-8 ${isDark ? 'border-slate-800' : 'border-gray-200'}`}>

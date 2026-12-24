@@ -1,6 +1,8 @@
 // src/app/api/sync/pull/route.ts
 import { NextResponse } from 'next/server';
 import { Pool, PoolClient } from 'pg';
+import { cookies } from 'next/headers';
+import { verifySessionToken } from '@/lib/auth';
 
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
@@ -8,30 +10,76 @@ const pool = new Pool({
 });
 
 export async function GET(request: Request) {
-  const { searchParams } = new URL(request.url);
-  
-  const userIdentifier = 
-    searchParams.get('volunteerIdentifier') || 
-    searchParams.get('volunteerEmail') || 
-    searchParams.get('identifier') || 
-    searchParams.get('managerEmail') || 
-    searchParams.get('managerIdentifier');
-
-  if (!userIdentifier) {
-    return NextResponse.json({ error: 'Missing user identity lock identifier' }, { status: 400 });
-  }
-
-  // 🛡️ Safeguard: Extract and normalize the 'since' timestamp. If it's corrupted or set in the future, fallback to 0.
-  const rawSince = searchParams.get('since');
-  const parsedSince = rawSince ? Number(rawSince) : 0;
-  const sinceTimestamp = !isNaN(parsedSince) && parsedSince > 0 && parsedSince <= Date.now() ? parsedSince : 0;
-
   let client: PoolClient | null = null;
+
   try {
+    // 🔒 SECURITY CHECK 1: Enforce Authentication & Login via Cookie or Bearer Token
+    const cookieStore = await cookies();
+    const sessionToken = cookieStore.get('auth_token')?.value || request.headers.get('authorization')?.replace('Bearer ', '');
+
+    if (!sessionToken) {
+      return NextResponse.json(
+        { success: false, error: 'Unauthorized: Missing active login session.' },
+        { status: 401 }
+      );
+    }
+
+    // Cryptographically verify session token and extract authenticated user identity
+    const sessionUser = await verifySessionToken(sessionToken);
+    if (!sessionUser || (!sessionUser.email && !sessionUser.identifier)) {
+      return NextResponse.json(
+        { success: false, error: 'Forbidden: Invalid or expired session token.' },
+        { status: 403 }
+      );
+    }
+
+    // Use strictly verified user identifier from the secure session payload
+    const userIdentifier = sessionUser.email || sessionUser.identifier;
+
     client = await pool.connect();
     if (!client) throw new Error('Failed to acquire database connection.');
 
-    // 1. Fetch all events assigned to or created by this manager/volunteer[cite: 6]
+    // 🔒 SECURITY CHECK 2: PostgreSQL-Native Rate Limiting 
+    // Ensures table exists and checks/increments requests within a 60-second sliding window
+    const windowSizeMs = 60 * 1000; 
+    const maxRequests = 30; 
+    const now = Date.now();
+    const windowStartThreshold = now - windowSizeMs;
+
+    const rateLimitQuery = `
+      INSERT INTO api_rate_limits (identifier, request_count, window_start)
+      VALUES ($1, 1, $2)
+      ON CONFLICT (identifier) DO UPDATE
+      SET 
+        request_count = CASE 
+          WHEN api_rate_limits.window_start < $3 THEN 1 
+          ELSE api_rate_limits.request_count + 1 
+        END,
+        window_start = CASE 
+          WHEN api_rate_limits.window_start < $3 THEN $2 
+          ELSE api_rate_limits.window_start 
+        END
+      RETURNING request_count;
+    `;
+
+    const rateLimitResult = await client.query(rateLimitQuery, [userIdentifier, now, windowStartThreshold]);
+    const currentCount = rateLimitResult.rows[0]?.request_count || 1;
+
+    if (currentCount > maxRequests) {
+      return NextResponse.json(
+        { success: false, error: 'Too many requests. Please try again shortly.' },
+        { status: 429 }
+      );
+    }
+
+    const { searchParams } = new URL(request.url);
+
+    // 🛡️ Safeguard: Extract and normalize the 'since' timestamp. If corrupted or in the future, fallback to 0.
+    const rawSince = searchParams.get('since');
+    const parsedSince = rawSince ? Number(rawSince) : 0;
+    const sinceTimestamp = !isNaN(parsedSince) && parsedSince > 0 && parsedSince <= Date.now() ? parsedSince : 0;
+
+    // 1. Fetch all events assigned to or created by this authenticated manager/volunteer
     const eventsQuery = `
       SELECT DISTINCT e.*, me.assigned_desk FROM events e
       JOIN manager_events me ON e.id = me.event_id
@@ -47,12 +95,12 @@ export async function GET(request: Request) {
     let rawUsers: any[] = [];
 
     if (eventIds.length > 0) {
-      // 2. Fetch guests (supports delta filtering by timestamp if columns exist, else returns full set)[cite: 6]
+      // 2. Fetch guests scoped strictly to authorized event IDs
       const guestsQuery = `SELECT * FROM guests WHERE event_id = ANY($1);`;
       const guestsResult = await client.query(guestsQuery, [eventIds]);
       rawGuests = guestsResult.rows;
 
-      // 3. Fetch all event registrations with competition and age group details[cite: 6]
+      // 3. Fetch all event registrations with competition and age group details
       const registrationsQuery = `
         SELECT 
           id,
@@ -84,7 +132,7 @@ export async function GET(request: Request) {
       });
       rawRegistrations = registrationsResult.rows;
 
-      // 4. Fetch manager_events link rows[cite: 6]
+      // 4. Fetch manager_events link rows securely
       const linksQuery = `
         SELECT DISTINCT me.* FROM manager_events me
         WHERE me.event_id = ANY($1) OR LOWER(me.manager_identifier) = LOWER($2);
@@ -92,7 +140,7 @@ export async function GET(request: Request) {
       const linksResult = await client.query(linksQuery, [eventIds, userIdentifier]);
       rawLinks = linksResult.rows;
 
-      // 5. Robust volunteer & user query[cite: 6]
+      // 5. Restrict user records down to authorized scope instead of a broad table dump
       const usersQuery = `
         SELECT DISTINCT 
           u.id,
@@ -100,8 +148,6 @@ export async function GET(request: Request) {
           u.email,
           u.phone,
           u.role,
-          u.passkey,
-          u.password_hash,
           me.assigned_desk,
           me.event_id AS assigned_event_id
         FROM users u
@@ -114,12 +160,12 @@ export async function GET(request: Request) {
       `;
       
       const usersResult = await client.query(usersQuery, [eventIds, userIdentifier]).catch(async () => {
-        return await client!.query(`SELECT * FROM users;`);
+        return { rows: [] };
       });
       rawUsers = usersResult.rows;
     }
 
-    // Build robust memory lookup maps for event registrations normalized by phone and email[cite: 6]
+    // Build robust memory lookup maps for event registrations normalized by phone and email
     const regMapByPhone = new Map();
     const regMapByEmail = new Map();
 
@@ -138,7 +184,7 @@ export async function GET(request: Request) {
       }
     });
 
-    // Format events[cite: 6]
+    // Format events
     const formattedEvents = rawEvents.map(e => {
       let parsedCompetitions = [];
       if (e.competitions) {
@@ -177,7 +223,7 @@ export async function GET(request: Request) {
       };
     });
 
-    // Format guests with normalized lookup mapping for competitionTitle and ageGroupLabel[cite: 6]
+    // Format guests with normalized lookup mapping for competitionTitle and ageGroupLabel
     const formattedGuests = rawGuests.map(g => {
       const cleanPhone = g.phone ? String(g.phone).replace(/\D/g, '').slice(-10) : '';
       const cleanEmail = g.email ? String(g.email).trim().toLowerCase() : '';
@@ -222,7 +268,7 @@ export async function GET(request: Request) {
       };
     });
 
-    // Format event registrations[cite: 6]
+    // Format event registrations
     const formattedRegistrations = rawRegistrations.map(r => {
       let parsedCustomAnswers = {};
       if (r.custom_answers) {
@@ -257,7 +303,7 @@ export async function GET(request: Request) {
       };
     });
 
-    // Format manager_events links[cite: 6]
+    // Format manager_events links
     const formattedLinks = rawLinks.map(l => ({
       id: l.id ? Number(l.id) : undefined,
       managerIdentifier: l.manager_identifier,
@@ -267,7 +313,7 @@ export async function GET(request: Request) {
       syncStatus: 'synced'
     }));
 
-    // Format users[cite: 6]
+    // Format users (scrubbing sensitive credential hashes)
     const formattedUsers = rawUsers.map(u => ({
       id: u.id ? Number(u.id) : undefined,
       name: u.name || (u.email ? u.email.split('@')[0] : 'User'),
@@ -275,8 +321,6 @@ export async function GET(request: Request) {
       identifier: u.email || u.identifier || '',
       phone: u.phone || '',
       role: u.role || 'volunteer',
-      passkey: u.passkey || u.password_hash || '',
-      passwordHash: u.password_hash || u.passkey || '',
       assignedDesk: u.assigned_desk || 'CHECK_IN',
       activeEventId: u.assigned_event_id ? Number(u.assigned_event_id) : undefined,
       syncStatus: 'synced'
@@ -295,8 +339,9 @@ export async function GET(request: Request) {
     });
 
   } catch (error: any) {
-    console.error('❌ Pull sync error:', error);
-    return NextResponse.json({ error: error?.message || 'Pull failed' }, { status: 500 });
+    console.error('❌ Secure pull sync error:', error);
+    // Mask internal database error details from clients
+    return NextResponse.json({ success: false, error: 'Internal server synchronization error.' }, { status: 500 });
   } finally {
     if (client) client.release();
   }

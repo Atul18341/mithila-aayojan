@@ -2,8 +2,8 @@
 
 import React, { useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { 
-  User, Lock, ShieldCheck, Sparkles, ArrowRight, 
+import {
+  User, Lock, ShieldCheck, Sparkles, ArrowRight,
   Moon, Sun, Loader2, KeyRound, Briefcase
 } from 'lucide-react';
 import { db } from '../../lib/db';
@@ -16,14 +16,13 @@ export default function SecuritySignupPage() {
   const [confirmPassword, setConfirmPassword] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [statusMessage, setStatusMessage] = useState<{ type: 'error' | 'success'; text: string } | null>(null);
-  
+
   const router = useRouter();
 
   const handleSignup = async (e: React.FormEvent) => {
     e.preventDefault();
     setStatusMessage(null);
 
-    // 1. SECURITY PRE-FLIGHT VALIDATIONS
     if (!identifier || !name || !password || !confirmPassword) {
       setStatusMessage({ type: 'error', text: 'All operational leadership parameters require configuration.' });
       return;
@@ -43,7 +42,6 @@ export default function SecuritySignupPage() {
     const cleanIdentifier = identifier.trim().toLowerCase();
 
     try {
-      // 2. CHECK IF EXECUTIVE DISPATCH ID ALREADY EXISTS
       const identityExists = await db.users
         .where('identifier')
         .equals(cleanIdentifier)
@@ -55,26 +53,46 @@ export default function SecuritySignupPage() {
         return;
       }
 
-      // 3. ENROLL SECURE MANAGEMENT EXECUTIVE ENVIRONMENT
+      // Hash with Argon2id on the server so Neon PostgreSQL receives a valid $argon2id$ PHC hash
+      const res = await fetch('/api/auth/signup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          identifier: cleanIdentifier,
+          name: name.trim(),
+          password,
+        }),
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success) {
+        setStatusMessage({
+          type: 'error',
+          text: data?.message || 'Unable to provision secure manager workspace authorization at this time.',
+        });
+        setIsLoading(false);
+        return;
+      }
+
+      // Store only the Argon2id hash locally (never the plaintext password)
       await db.users.add({
         identifier: cleanIdentifier,
         name: name.trim(),
-        passkey: password,              
-        role: 'manager',                 // Strictly locked down to Event Manager context execution
-        activeEventId: 0,             
-        token: 'LOCAL_OFFLINE_SETUP',   
-        cachedAt: Date.now(), 
-        syncStatus:'pending'           
+        passkey: data.passwordHash,
+        role: 'manager',
+        activeEventId: 0,
+        token: 'SERVER_ENROLLED',
+        cachedAt: Date.now(),
+        syncStatus: 'synced',
       });
 
       setStatusMessage({ type: 'success', text: 'Welcome to leadership. Establishing your digital event command matrix...' });
-      
+
       setTimeout(() => {
         router.push('/login');
       }, 1500);
-
     } catch (err) {
-      console.error("Critical core initialization transaction failure:", err);
+      console.error('Critical core initialization transaction failure:', err);
       setStatusMessage({ type: 'error', text: 'Unable to provision secure manager workspace authorization at this time.' });
     } finally {
       setIsLoading(false);
@@ -90,15 +108,12 @@ export default function SecuritySignupPage() {
 
   return (
     <div className={`min-h-screen ${theme.bg} ${theme.textMain} transition-colors duration-500 flex flex-col justify-center items-center p-4 relative overflow-hidden`}>
-      
-      {/* BACKGROUND GRAPHIC ORCHESTRATION */}
       <div className="absolute top-1/4 left-1/2 -translate-x-1/2 -translate-y-1/2 w-96 h-96 bg-blue-600/10 rounded-full blur-3xl pointer-events-none" />
 
-      {/* THEME SWITCHER */}
       <div className="absolute top-6 right-6">
-        <button 
+        <button
           type="button"
-          onClick={() => setIsDark(!isDark)} 
+          onClick={() => setIsDark(!isDark)}
           className={`w-12 h-12 rounded-2xl border transition-all flex items-center justify-center relative overflow-hidden ${theme.input}`}
         >
           <div className={`transition-all duration-500 transform ${isDark ? 'translate-y-0' : 'translate-y-12 opacity-0'}`}>
@@ -110,9 +125,7 @@ export default function SecuritySignupPage() {
         </button>
       </div>
 
-      {/* CORE REGISTRATION INTERFACE BLOCK */}
       <div className={`w-full max-w-md border p-8 rounded-[2.5rem] relative z-10 backdrop-blur-xl transition-all duration-300 ${theme.card}`}>
-        
         <div className="text-center space-y-2 mb-6">
           <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-blue-500/10 text-blue-400 border border-blue-500/20 text-[9px] font-black uppercase tracking-widest">
             <Sparkles size={10} className="animate-pulse" /> Executive Command
@@ -125,8 +138,8 @@ export default function SecuritySignupPage() {
 
         {statusMessage && (
           <div className={`mb-6 p-4 rounded-2xl border text-xs font-bold text-center animate-in fade-in zoom-in-95 ${
-            statusMessage.type === 'success' 
-              ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-400' 
+            statusMessage.type === 'success'
+              ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-400'
               : 'bg-red-500/10 border-red-500/20 text-red-400'
           }`}>
             {statusMessage.text}
@@ -134,13 +147,11 @@ export default function SecuritySignupPage() {
         )}
 
         <form onSubmit={handleSignup} className="space-y-4">
-          
-          {/* FIELD: FULL NAME */}
           <div className="space-y-1">
             <label className="text-[9px] font-black text-slate-500 uppercase tracking-widest ml-1">Director/Manager Identity Name</label>
             <div className="relative">
               <User size={16} className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-500" />
-              <input 
+              <input
                 type="text"
                 placeholder="EX: Atul Kumar"
                 value={name}
@@ -151,12 +162,11 @@ export default function SecuritySignupPage() {
             </div>
           </div>
 
-          {/* FIELD: IDENTIFIER */}
           <div className="space-y-1">
             <label className="text-[9px] font-black text-slate-500 uppercase tracking-widest ml-1">Workspace Login Identifier</label>
             <div className="relative">
               <KeyRound size={16} className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-500" />
-              <input 
+              <input
                 type="text"
                 placeholder="manager@lyss.in"
                 value={identifier}
@@ -167,7 +177,6 @@ export default function SecuritySignupPage() {
             </div>
           </div>
 
-          {/* LOCKED ASSIGNED ROLE IDENTITY FIELD */}
           <div className="space-y-1">
             <label className="text-[9px] font-black text-slate-500 uppercase tracking-widest ml-1">Assigned Operational Authority</label>
             <div className="relative">
@@ -178,12 +187,11 @@ export default function SecuritySignupPage() {
             </div>
           </div>
 
-          {/* FIELD: PASSKEY */}
           <div className="space-y-1">
             <label className="text-[9px] font-black text-slate-500 uppercase tracking-widest ml-1">Secure Passkey</label>
             <div className="relative">
               <Lock size={16} className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-500" />
-              <input 
+              <input
                 type="password"
                 placeholder="••••••••"
                 value={password}
@@ -194,12 +202,11 @@ export default function SecuritySignupPage() {
             </div>
           </div>
 
-          {/* FIELD: CONFIRM PASSKEY */}
           <div className="space-y-1">
             <label className="text-[9px] font-black text-slate-500 uppercase tracking-widest ml-1">Confirm Security Credentials</label>
             <div className="relative">
               <ShieldCheck size={16} className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-500" />
-              <input 
+              <input
                 type="password"
                 placeholder="••••••••"
                 value={confirmPassword}
@@ -234,7 +241,6 @@ export default function SecuritySignupPage() {
             Authorized Profile Registered? Return to Hub
           </button>
         </div>
-
       </div>
 
       <footer className="mt-8 text-[8px] font-black text-slate-600 uppercase tracking-[0.25em] relative z-10">
