@@ -58,7 +58,6 @@ export async function POST(request: Request) {
     const body = await request.json().catch(() => ({}));
     const passId = String(body.passId ?? '').trim();
     const eventId = Number(body.eventId);
-    const passImageUrl = typeof body.passImageUrl === 'string' ? body.passImageUrl.trim() : '';
 
     if (!passId || !Number.isFinite(eventId) || eventId <= 0) {
       return NextResponse.json(
@@ -87,19 +86,14 @@ export async function POST(request: Request) {
     // 3. Load guest record from public.guests (matches numeric id or qr_token)
     const guestRes = await dbClient.query(
       `SELECT
-         g.id,
-         g.event_id,
-         g.name,
-         g.phone,
-         g.qr_token,
-         g.type,
-         g.whatsapp_opt_in,
-         g.whatsapp_status,
-         e.title AS event_title
-       FROM public.guests g
-       LEFT JOIN public.events e ON e.id = g.event_id
-       WHERE g.event_id = $1
-         AND (g.id::text = $2 OR g.qr_token = $2)
+         id,
+         event_id,
+         phone,
+         whatsapp_opt_in,
+         whatsapp_status
+       FROM public.guests
+       WHERE event_id = $1
+         AND (id::text = $2 OR qr_token = $2)
        LIMIT 1;`,
       [eventId, passId]
     );
@@ -109,31 +103,12 @@ export async function POST(request: Request) {
     }
 
     const guest = guestRes.rows[0];
-    const passCode = String(guest.qr_token || guest.id);
-
     const toPhone = normalizeWaPhone(guest.phone);
     if (!/^\d{10,15}$/.test(toPhone)) {
       return NextResponse.json({ success: false, message: 'Invalid recipient phone number.' }, { status: 400 });
     }
 
-    const components: Array<Record<string, unknown>> = [];
-    if (passImageUrl.startsWith('https://')) {
-      components.push({
-        type: 'header',
-        parameters: [{ type: 'image', image: { link: passImageUrl } }],
-      });
-    }
-
-    components.push({
-      type: 'body',
-      parameters: [
-        { type: 'text', text: String(guest.name) },
-        { type: 'text', text: String(guest.event_title || `Event #${guest.event_id}`) },
-        { type: 'text', text: passCode },
-      ],
-    });
-
-    // 4. Send approved Utility template via Meta Cloud API
+    // 4. Send text-only template (0 placeholders / no components) via Meta Cloud API
     const graphRes = await fetch(
       `https://graph.facebook.com/${GRAPH_API_VERSION}/${WHATSAPP_PHONE_NUMBER_ID}/messages`,
       {
@@ -150,7 +125,6 @@ export async function POST(request: Request) {
           template: {
             name: WHATSAPP_TEMPLATE_NAME,
             language: { code: WHATSAPP_TEMPLATE_LANG },
-            
           },
         }),
         cache: 'no-store',
