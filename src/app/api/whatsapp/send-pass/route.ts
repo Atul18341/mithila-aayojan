@@ -58,6 +58,8 @@ export async function POST(request: Request) {
     const body = await request.json().catch(() => ({}));
     const passId = String(body.passId ?? '').trim();
     const eventId = Number(body.eventId);
+    const requireOptIn = Boolean(body.requireOptIn);
+    const templateComponents = Array.isArray(body.components) ? body.components : undefined;
 
     if (!passId || !Number.isFinite(eventId) || eventId <= 0) {
       return NextResponse.json(
@@ -83,32 +85,55 @@ export async function POST(request: Request) {
       );
     }
 
-    // 3. Load guest record from public.guests (matches numeric id or qr_token)
+    // 3. Load guest record from public.guests (matches integer id or qr_token)
     const guestRes = await dbClient.query(
       `SELECT
          id,
          event_id,
+         name,
+         type,
+         qr_token,
          phone,
          whatsapp_opt_in,
          whatsapp_status
        FROM public.guests
        WHERE event_id = $1
-         AND (id::text = $2 OR qr_token = $2)
+         AND (id::text = $2 OR LOWER(qr_token) = LOWER($2))
        LIMIT 1;`,
       [eventId, passId]
     );
 
     if (guestRes.rowCount === 0) {
-      return NextResponse.json({ success: false, message: 'Guest pass not found.' }, { status: 404 });
+      console.warn('WhatsApp send-pass lookup missed:', { eventId, passId });
+      return NextResponse.json(
+        { success: false, message: 'Guest pass not found.', debug: { eventId, passId } },
+        { status: 404 }
+      );
     }
 
     const guest = guestRes.rows[0];
+
+    if (requireOptIn && !guest.whatsapp_opt_in) {
+      return NextResponse.json(
+        { success: false, message: 'Guest has not opted in for WhatsApp messages.' },
+        { status: 409 }
+      );
+    }
+
     const toPhone = normalizeWaPhone(guest.phone);
     if (!/^\d{10,15}$/.test(toPhone)) {
       return NextResponse.json({ success: false, message: 'Invalid recipient phone number.' }, { status: 400 });
     }
 
-    // 4. Send text-only template (0 placeholders / no components) via Meta Cloud API
+    // 4. Send template via Meta Cloud API
+    const templatePayload: Record<string, unknown> = {
+      name: WHATSAPP_TEMPLATE_NAME,
+      language: { code: WHATSAPP_TEMPLATE_LANG },
+    };
+    if (templateComponents && templateComponents.length > 0) {
+      templatePayload.components = templateComponents;
+    }
+
     const graphRes = await fetch(
       `https://graph.facebook.com/${GRAPH_API_VERSION}/${WHATSAPP_PHONE_NUMBER_ID}/messages`,
       {
@@ -122,10 +147,7 @@ export async function POST(request: Request) {
           recipient_type: 'individual',
           to: toPhone,
           type: 'template',
-          template: {
-            name: WHATSAPP_TEMPLATE_NAME,
-            language: { code: WHATSAPP_TEMPLATE_LANG },
-          },
+          template: templatePayload,
         }),
         cache: 'no-store',
       }
@@ -158,7 +180,6 @@ export async function POST(request: Request) {
       `UPDATE public.guests
        SET whatsapp_message_id = $2,
            whatsapp_status = 'sent',
-           whatsapp_status_rank = GREATEST(COALESCE(whatsapp_status_rank, 0), 1),
            whatsapp_sent_at = NOW(),
            whatsapp_error = NULL,
            server_updated_at = NOW()
@@ -169,6 +190,7 @@ export async function POST(request: Request) {
     return NextResponse.json({
       success: true,
       guestId: guest.id,
+      qrToken: guest.qr_token,
       wamid,
       status: 'sent',
     });

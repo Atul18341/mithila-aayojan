@@ -468,7 +468,7 @@ export default function GuestManagementPage() {
         skipped++;
       } else if (bulkMode === 'api') {
         try {
-          const passId = guest.guestId || guest.id;
+          const passId = guest.qrToken || guest.qr_token || guest.guestId || guest.id;
           const res = await fetch('/api/whatsapp/send-pass', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
