@@ -24,7 +24,7 @@ interface SessionPayload {
   role: string;
 }
 
-function normalizeWaPhone(raw: string): string {
+function normalizeWaPhone(raw?: string | null): string {
   const digits = String(raw || '').replace(/\D/g, '');
   if (digits.length === 10) return `91${digits}`;
   return digits;
@@ -56,7 +56,7 @@ export async function POST(request: Request) {
     }
 
     const body = await request.json().catch(() => ({}));
-    const passId = String(body.passId || '').trim();
+    const passId = String(body.passId ?? '').trim();
     const eventId = Number(body.eventId);
     const passImageUrl = typeof body.passImageUrl === 'string' ? body.passImageUrl.trim() : '';
 
@@ -84,32 +84,34 @@ export async function POST(request: Request) {
       );
     }
 
-    // 3. Load guest pass & enforce explicit WhatsApp opt-in
-    const passRes = await dbClient.query(
-      `SELECT id, event_id, pass_code, guest_name, phone, whatsapp_opt_in, whatsapp_status
-       FROM passes
-       WHERE id = $1 AND event_id = $2
+    // 3. Load guest record from public.guests (matches numeric id or qr_token)
+    const guestRes = await dbClient.query(
+      `SELECT
+         g.id,
+         g.event_id,
+         g.name,
+         g.phone,
+         g.qr_token,
+         g.type,
+         g.whatsapp_opt_in,
+         g.whatsapp_status,
+         e.title AS event_title
+       FROM public.guests g
+       LEFT JOIN public.events e ON e.id = g.event_id
+       WHERE g.event_id = $1
+         AND (g.id::text = $2 OR g.qr_token = $2)
        LIMIT 1;`,
-      [passId, eventId]
+      [eventId, passId]
     );
 
-    if (passRes.rowCount === 0) {
-      return NextResponse.json({ success: false, message: 'Pass not found.' }, { status: 404 });
+    if (guestRes.rowCount === 0) {
+      return NextResponse.json({ success: false, message: 'Guest pass not found.' }, { status: 404 });
     }
 
-    const pass = passRes.rows[0];
-    if (!pass.whatsapp_opt_in) {
-      return NextResponse.json(
-        {
-          success: false,
-          code: 'OPT_IN_REQUIRED',
-          message: 'Guest has not opted in for WhatsApp API messages. Use manual share instead.',
-        },
-        { status: 409 }
-      );
-    }
+    const guest = guestRes.rows[0];
+    const passCode = String(guest.qr_token || guest.id);
 
-    const toPhone = normalizeWaPhone(pass.phone);
+    const toPhone = normalizeWaPhone(guest.phone);
     if (!/^\d{10,15}$/.test(toPhone)) {
       return NextResponse.json({ success: false, message: 'Invalid recipient phone number.' }, { status: 400 });
     }
@@ -125,8 +127,9 @@ export async function POST(request: Request) {
     components.push({
       type: 'body',
       parameters: [
-        { type: 'text', text: String(pass.guest_name) },
-        { type: 'text', text: String(pass.pass_code) },
+        { type: 'text', text: String(guest.name) },
+        { type: 'text', text: String(guest.event_title || `Event #${guest.event_id}`) },
+        { type: 'text', text: passCode },
       ],
     });
 
@@ -147,7 +150,7 @@ export async function POST(request: Request) {
           template: {
             name: WHATSAPP_TEMPLATE_NAME,
             language: { code: WHATSAPP_TEMPLATE_LANG },
-            components,
+            
           },
         }),
         cache: 'no-store',
@@ -159,34 +162,39 @@ export async function POST(request: Request) {
 
     if (!graphRes.ok || !wamid) {
       const errCode = graphData?.error?.code ? String(graphData.error.code) : 'API_ERROR';
+      const errMsg = String(graphData?.error?.message || `Meta API error (${graphRes.status})`).slice(0, 500);
+
       await dbClient.query(
-        `UPDATE passes
-         SET whatsapp_status = 'failed', whatsapp_last_error = $2, updated_at = NOW()
+        `UPDATE public.guests
+         SET whatsapp_status = 'failed',
+             whatsapp_error = $2,
+             server_updated_at = NOW()
          WHERE id = $1;`,
-        [passId, errCode]
+        [guest.id, `${errCode}: ${errMsg}`]
       );
 
       return NextResponse.json(
-        { success: false, message: 'WhatsApp dispatch failed.', errorCode: errCode },
+        { success: false, message: 'WhatsApp dispatch failed.', errorCode: errCode, detail: errMsg },
         { status: 502 }
       );
     }
 
-    // 5. Persist WAMID and 'sent' status (rank 1)
+    // 5. Persist WAMID and 'sent' status on public.guests
     await dbClient.query(
-      `UPDATE passes
-       SET whatsapp_wamid = $2,
+      `UPDATE public.guests
+       SET whatsapp_message_id = $2,
            whatsapp_status = 'sent',
            whatsapp_status_rank = GREATEST(COALESCE(whatsapp_status_rank, 0), 1),
            whatsapp_sent_at = NOW(),
-           whatsapp_last_error = NULL,
-           updated_at = NOW()
+           whatsapp_error = NULL,
+           server_updated_at = NOW()
        WHERE id = $1;`,
-      [passId, wamid]
+      [guest.id, wamid]
     );
 
     return NextResponse.json({
       success: true,
+      guestId: guest.id,
       wamid,
       status: 'sent',
     });

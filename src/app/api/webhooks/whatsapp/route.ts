@@ -1,8 +1,15 @@
+// src/app/api/webhooks/whatsapp/route.ts
 import crypto from "node:crypto";
 import { NextRequest, NextResponse, after } from "next/server";
+import { Pool } from "pg";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: { rejectUnauthorized: true },
+});
 
 type WhatsAppWebhookPayload = {
   object?: string;
@@ -33,6 +40,13 @@ type WhatsAppWebhookPayload = {
       };
     }>;
   }>;
+};
+
+const STATUS_RANK: Record<string, number> = {
+  sent: 1,
+  delivered: 2,
+  read: 3,
+  failed: 0,
 };
 
 function verifyMetaSignature(
@@ -97,7 +111,8 @@ export async function GET(req: NextRequest) {
  * and processes inbound messages / delivery statuses asynchronously.
  */
 export async function POST(req: NextRequest) {
-  const appSecret = process.env.META_APP_SECRET;
+  const appSecret =
+    process.env.META_APP_SECRET || process.env.WHATSAPP_APP_SECRET;
   if (!appSecret) {
     return NextResponse.json(
       { error: "Meta app secret not configured" },
@@ -132,38 +147,108 @@ export async function POST(req: NextRequest) {
 }
 
 async function processWhatsAppPayload(payload: WhatsAppWebhookPayload) {
-  for (const entry of payload.entry ?? []) {
-    const wabaId = entry.id;
+  let client;
+  try {
+    client = await pool.connect();
 
-    for (const change of entry.changes ?? []) {
-      const value = change.value;
-      if (!value) continue;
+    for (const entry of payload.entry ?? []) {
+      const wabaId = entry.id;
 
-      const phoneNumberId = value.metadata?.phone_number_id;
+      for (const change of entry.changes ?? []) {
+        const value = change.value;
+        if (!value) continue;
 
-      for (const message of value.messages ?? []) {
-        // 1. Deduplicate by message.id in PostgreSQL / Prisma (unique constraint)
-        // 2. Update last_inbound_at for the 24-hour customer service window
-        console.log("[WA inbound]", {
-          wabaId,
-          phoneNumberId,
-          messageId: message.id,
-          from: message.from,
-          type: message.type,
-        });
-      }
+        const phoneNumberId = value.metadata?.phone_number_id;
 
-      for (const status of value.statuses ?? []) {
-        // 1. Deduplicate / order monotonically using status.id + status.timestamp
-        // 2. Map status.id (wamid) back to your outbound notification row
-        console.log("[WA status]", {
-          wabaId,
-          phoneNumberId,
-          messageId: status.id,
-          status: status.status,
-          errors: status.errors,
-        });
+        // 1. Delivery / read / failed status updates -> public.guests
+        for (const status of value.statuses ?? []) {
+          const wamid = status?.id;
+          const nextStatus = status?.status;
+          if (!wamid || !nextStatus) continue;
+
+          const nextRank = STATUS_RANK[nextStatus] ?? 0;
+          const errText =
+            nextStatus === "failed"
+              ? String(
+                  status?.errors?.[0]?.title ||
+                    status?.errors?.[0]?.message ||
+                    status?.errors?.[0]?.code ||
+                    "Delivery failed"
+                ).slice(0, 500)
+              : null;
+
+          await client.query(
+            `UPDATE public.guests
+             SET whatsapp_status = CASE
+                   WHEN $2 = 'failed' AND COALESCE(whatsapp_status_rank, 0) < 2 THEN 'failed'
+                   WHEN COALESCE(whatsapp_status_rank, 0) <= $3 THEN $2
+                   ELSE whatsapp_status
+                 END,
+                 whatsapp_status_rank = GREATEST(COALESCE(whatsapp_status_rank, 0), $3),
+                 whatsapp_delivered_at = CASE
+                   WHEN $2 = 'delivered' THEN COALESCE(whatsapp_delivered_at, NOW())
+                   ELSE whatsapp_delivered_at
+                 END,
+                 whatsapp_read_at = CASE
+                   WHEN $2 = 'read' THEN COALESCE(whatsapp_read_at, NOW())
+                   ELSE whatsapp_read_at
+                 END,
+                 whatsapp_error = CASE
+                   WHEN $2 = 'failed' THEN $4
+                   WHEN $2 IN ('delivered', 'read') THEN NULL
+                   ELSE whatsapp_error
+                 END,
+                 server_updated_at = NOW()
+             WHERE whatsapp_message_id = $1`,
+            [wamid, nextStatus, nextRank, errText]
+          );
+
+          console.log("[WA status]", {
+            wabaId,
+            phoneNumberId,
+            messageId: wamid,
+            status: nextStatus,
+            errors: status.errors,
+          });
+        }
+
+        // 2. Inbound messages & STOP / opt-out handling -> public.guests
+        for (const message of value.messages ?? []) {
+          const fromDigits = String(message?.from || "").replace(/\D/g, "");
+          const textBody = String(message?.text?.body || "")
+            .trim()
+            .toUpperCase();
+
+          if (
+            fromDigits &&
+            (textBody === "STOP" ||
+              textBody === "UNSUBSCRIBE" ||
+              textBody === "OPT OUT")
+          ) {
+            const last10 = fromDigits.slice(-10);
+            await client.query(
+              `UPDATE public.guests
+               SET whatsapp_opt_in = false,
+                   whatsapp_status = 'opted_out',
+                   server_updated_at = NOW()
+               WHERE right(regexp_replace(COALESCE(phone, ''), '\\D', '', 'g'), 10) = $1`,
+              [last10]
+            );
+          }
+
+          console.log("[WA inbound]", {
+            wabaId,
+            phoneNumberId,
+            messageId: message.id,
+            from: message.from,
+            type: message.type,
+          });
+        }
       }
     }
+  } catch (err: any) {
+    console.error("[WA webhook DB error]", err?.message || err);
+  } finally {
+    if (client) client.release();
   }
 }
